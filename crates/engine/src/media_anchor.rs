@@ -230,6 +230,22 @@ mod tests {
         path
     }
 
+    /// `<root>/Project/p.fcproj` using `<root>/Media/{a,b}.mov`, saved in the legacy fork format
+    /// (absolute media paths plus `saved_dir` in the envelope, no `saved_media_paths`).
+    fn saved_legacy_show(root: &std::path::Path) -> String {
+        let media = root.join("Media");
+        std::fs::create_dir_all(&media).unwrap();
+        let (a, b) = (media.join("a.mov"), media.join("b.mov"));
+        make_movie(&a, DemoScene::Aurora, 160, 90, 12);
+        make_movie(&b, DemoScene::CityNight, 160, 90, 12);
+        let (s, _, _) = session_with(&[&a, &b]);
+        std::fs::create_dir_all(root.join("Project")).unwrap();
+        let path = root.join("Project").join("p.fcproj").to_string_lossy().into_owned();
+        let bytes = filmcraft_format::encode_at(&s.project, None, folder_of(&path).as_deref(), false);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     fn media_paths(s: &Session) -> Vec<String> {
         let mut v: Vec<String> = s
             .project
@@ -253,7 +269,8 @@ mod tests {
         let old = root.join("Show");
         let path = saved_show(&old);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"saved_dir\""), "the file records its folder");
+        assert!(text.contains("\"saved_media_paths\""), "the file records relative fallback paths");
+        assert!(text.contains("\"../Media/a.mov\""), "media paths are stored relative to the project");
         let new = root.join("Elsewhere").join("Show");
         std::fs::create_dir_all(new.parent().unwrap()).unwrap();
         std::fs::rename(&old, &new).unwrap();
@@ -304,11 +321,11 @@ mod tests {
     }
 
     #[test]
-    fn media_without_a_recorded_identity_does_not_follow() {
+    fn media_without_a_recorded_identity_follows_relative_paths() {
         let root = tmp_dir("anchor-no-identity");
         let old = root.join("Show");
         let path = saved_show(&old);
-        // as a project from an older build: no identity on any media
+        // as a project from a build without recorded identities: doc_path resolves relative paths
         fn strip(v: &mut serde_json::Value) {
             match v {
                 serde_json::Value::Object(o) => {
@@ -325,27 +342,53 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
         let new = root.join("Moved");
         std::fs::rename(&old, &new).unwrap();
-        // even an 18-byte file at the place is not taken: nothing proves it is the same
-        std::fs::write(new.join("Media").join("b.mov"), b"eighteen bytes....").unwrap();
         let mut s = Session::default();
         let r = s.execute("file.open", json!({"path": new.join("Project").join("p.fcproj").to_string_lossy()})).unwrap();
-        assert_eq!(r["missingMedia"], json!(2), "{r}");
+        assert_eq!(r["missingMedia"], json!(0), "{r}");
+        let want: Vec<String> = ["a.mov", "b.mov"].iter().map(|f| new.join("Media").join(f).to_string_lossy().into_owned()).collect();
+        assert_eq!(media_paths(&s), want);
     }
 
     #[test]
     fn an_older_file_without_the_folder_opens_as_before() {
         let root = tmp_dir("anchor-older");
         let old = root.join("Show");
-        let path = saved_show(&old);
-        // as an older build writes it: no saved_dir
-        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let mut doc = doc;
-        doc.as_object_mut().unwrap().remove("saved_dir");
-        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let media = old.join("Media");
+        std::fs::create_dir_all(&media).unwrap();
+        let (a, b) = (media.join("a.mov"), media.join("b.mov"));
+        make_movie(&a, DemoScene::Aurora, 160, 90, 12);
+        make_movie(&b, DemoScene::CityNight, 160, 90, 12);
+        let (s, _, _) = session_with(&[&a, &b]);
+        std::fs::create_dir_all(old.join("Project")).unwrap();
+        let path = old.join("Project").join("p.fcproj");
+        // as an older build writes it: absolute paths, no saved_dir and no saved_media_paths
+        std::fs::write(&path, filmcraft_format::encode_with_view(&s.project, None, false)).unwrap();
         let new = root.join("Moved");
         std::fs::rename(&old, &new).unwrap();
         let mut s = Session::default();
         let r = s.execute("file.open", json!({"path": new.join("Project").join("p.fcproj").to_string_lossy()})).unwrap();
         assert_eq!(r["missingMedia"], json!(2), "{r}");
+    }
+
+    #[test]
+    fn an_old_format_project_with_saved_dir_still_follows() {
+        let root = tmp_dir("anchor-legacy-saved-dir");
+        let old = root.join("Show");
+        let path = saved_legacy_show(&old);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"saved_dir\""), "legacy format records saved_dir");
+        assert!(!text.contains("\"saved_media_paths\""), "legacy format stores absolute paths");
+        let new = root.join("Moved");
+        std::fs::rename(&old, &new).unwrap();
+        // overwrite b.mov with a different file to verify legacy follow still checks identity
+        std::fs::write(new.join("Media").join("b.mov"), b"not the same movie").unwrap();
+        let moved = new.join("Project").join("p.fcproj").to_string_lossy().into_owned();
+        let mut s = Session::default();
+        let r = s.execute("file.open", json!({"path": moved})).unwrap();
+        assert_eq!(r["missingMedia"], json!(1), "a.mov follows via saved_dir, wrong b.mov stays missing: {r}");
+        let p = media_paths(&s);
+        assert!(p.contains(&new.join("Media").join("a.mov").to_string_lossy().into_owned()), "{p:?}");
+        assert!(p.contains(&old.join("Media").join("b.mov").to_string_lossy().into_owned()), "{p:?}");
+        assert!(!s.is_dirty(), "legacy follow is not an edit");
     }
 }

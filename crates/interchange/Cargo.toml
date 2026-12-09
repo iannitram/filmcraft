@@ -22,7 +22,7 @@ craft-aaf = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-roxmltree = { workspace = true } # ours (native Premiere import)
+roxmltree = { workspace = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] } # ours (native Premiere import)
 
 [dev-dependencies]

@@ -53,7 +53,7 @@ fn a_stale_auto_save_never_replaces_a_newer_manual_save() {
     let saved = std::fs::read(&proj).unwrap();
     // the worker still holds (or only now gets) the older revision and auto-saves it
     let per = s.persistence.as_ref().unwrap();
-    per.send_dirty(stale, stale_rev, Some(proj.clone()));
+    per.send_dirty(stale, s.media.clone(), stale_rev, Some(proj.clone()));
     per.auto_save_now().unwrap();
     assert_eq!(std::fs::read(&proj).unwrap(), saved, "an older auto-save replaced the newer Save");
     s.shutdown();

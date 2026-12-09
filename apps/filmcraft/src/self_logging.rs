@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_log::report::Report;
 
-use crate::graphics::GraphicsStart;
-use crate::logging::{self, AppLogger, Filter};
+use craft::gpu::startup::Start;
+use craft::platform::logs::{AppLogger, Filter, LogNames};
 
 #[path = "self_logging_report.rs"]
 pub mod report;
@@ -22,35 +22,34 @@ pub const REQUESTED_INNER_SIZE: [f32; 2] = [1600.0, 980.0];
 /// compositor has configured the window (Wayland sends the size it decided after the first frame).
 const SIZE_CHECK_FRAME: u64 = 3;
 
+const NAMES: LogNames = LogNames::new("filmcraft");
+
 /// FilmCraft, as craft-log names it.
 pub const APP: craft_log::App =
-    craft_log::App { name: "filmcraft", version: env!("CARGO_PKG_VERSION"), ours: "filmcraft*", default_filter: logging::DEFAULT_FILTER };
+    craft_log::App { name: "filmcraft", version: env!("CARGO_PKG_VERSION"), ours: "filmcraft*", default_filter: "warn,filmcraft*=info" };
 
-/// In place of [`logging::install`]: the same logger, wrapped. `None` when another logger was
-/// installed first.
+/// In place of [`craft::platform::logs::install`]: the same logger, wrapped. `None` when another
+/// logger was installed first.
 pub fn install() -> Option<&'static AppLogger> {
     static INNER: OnceLock<AppLogger> = OnceLock::new();
     let (spec, _) = APP.filter_spec();
     let filter = Filter::parse(&spec);
     let max = filter.max();
-    // upstream's own installer stays in their file, unused while this one is in place; naming it
-    // here keeps it compiled and warning-free without editing their file
-    let _upstream: fn() -> Option<&'static AppLogger> = logging::install;
-    let inner = INNER.get_or_init(|| AppLogger::new(filter, true));
+    let inner = INNER.get_or_init(|| AppLogger::new(NAMES, filter, true));
     craft_log::install_wrapped(&APP, inner, max).then_some(inner)
 }
 
 /// The log directory is known: record the log file's path for the lines that point at it.
 pub fn log_dir(dir: &Path) {
-    craft_log::set_log_path(Some(dir.join(logging::LOG_FILE)));
+    craft_log::set_log_path(Some(dir.join(NAMES.file())));
 }
 
 /// Start-up: write the diagnostic report into the log (after the log file, the crash hook, the
 /// hardware decoders and the graphics mode are settled, before the window opens). Waits for
 /// nothing: the helpers (`ffmpeg -version`) are probed on a background thread, whose line follows.
-pub fn start_report(data: Option<&Path>, graphics: &GraphicsStart) {
+pub fn start_report(data: Option<&Path>, graphics: &Start) {
     let mut r = Report::new(&APP);
-    let mode = graphics.mode().label();
+    let mode = crate::graphics::label(graphics.mode());
     r.add("graphics", "start mode", if graphics.degraded() { format!("{mode} (a fallback after failed starts)") } else { mode.to_owned() });
     r.add("graphics", "backends", std::env::var("WGPU_BACKEND").map_or_else(|_| "the start mode's".to_owned(), |b| format!("WGPU_BACKEND={b}")));
     r.add("graphics", "adapter", "chosen when the window opens: the \"graphics:\" line after this report");

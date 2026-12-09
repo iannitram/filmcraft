@@ -60,8 +60,10 @@ fn duration_follows_the_edit_list() {
     // a one-frame empty edit, then all four frames: five frames, and the last one is there
     let delayed = vec![Edit { segment_duration: 40, media_time: -1, media_rate: 0x10000 }, Edit { segment_duration: 160, media_time: 0, media_rate: 0x10000 }];
     let s = Mp4Source::open("delayed.mov", mov_with_edits(delayed)).expect("open");
-    assert_eq!(frames(&s), 5);
-    assert!(s.video_frame(FrameRequest::full(Tick::from_rational(4, 1, 25))).is_ok());
+    // the edit list spans five frames, but the presentation is rebased to the first picture,
+    // so four frames play and the last one is there (review on #1289)
+    assert_eq!(frames(&s), 4);
+    assert!(s.video_frame(FrameRequest::full(Tick::from_rational(3, 1, 25))).is_ok());
     // hostile segment durations fall back to the media duration instead of wrapping
     let huge = vec![Edit { segment_duration: u64::MAX, media_time: 0, media_rate: 0x10000 }];
     assert_eq!(frames(&Mp4Source::open("huge.mov", mov_with_edits(huge)).expect("open")), 4);
@@ -151,8 +153,9 @@ fn unedited_composition_delay_starts_at_the_first_picture() {
 
 /// A four-picture 25 fps ProRes MOV (64×32) whose pictures all sit one frame after their decode
 /// time, as the first picture of a B-frame stream does, and whose video track carries `edits`.
+/// When `with_audio` is true, adds a 48 kHz mono PCM audio track starting at t = 0.
 /// Picture `k` is a flat grey that gets brighter with `k`.
-fn delayed_mov_with_edits(edits: Vec<filmcraft_isobmff::Edit>) -> Arc<[u8]> {
+fn delayed_mov_with_edits(edits: Vec<filmcraft_isobmff::Edit>, with_audio: bool) -> Arc<[u8]> {
     let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).expect("writer");
     let mut cfg = TrackConfig::new(SampleEntry::prores(FourCc(*b"apch"), 64, 32), 25);
     cfg.edits = edits;
@@ -162,6 +165,15 @@ fn delayed_mov_with_edits(edits: Vec<filmcraft_isobmff::Edit>) -> Arc<[u8]> {
         fr.y.fill(100 + 200 * k);
         let data = craft_video::prores::Encoder::new(craft_video::prores::Profile::Hq, 64, 32).encode(&fr).expect("encode");
         mux.write_sample(t, WriteSample { data: &data, duration: 1, composition_offset: 1, is_sync: true }).expect("sample");
+    }
+    if with_audio {
+        let rate = 48_000u32;
+        let entry =
+            SampleEntry::pcm(filmcraft_isobmff::PcmConfig { bits: 16, float: false, big_endian: false, signed: true, channels: 1, sample_rate: rate as f64 });
+        let at = mux.add_track(TrackConfig::new(entry, rate)).expect("audio track");
+        let samples = rate / 5; // 200 ms (5 frames at 25 fps)
+        let data: Vec<u8> = (0..samples).flat_map(|_| 8192i16.to_le_bytes()).collect();
+        mux.write_sample(at, WriteSample { data: &data, duration: samples, composition_offset: 0, is_sync: true }).expect("audio sample");
     }
     mux.finish().expect("finish").into_inner().into()
 }
@@ -187,19 +199,23 @@ fn an_edit_that_starts_before_the_first_picture_starts_at_it() {
     // (movie timescale 1000: a frame is 40)
     let play = |media_time: i64| Edit { segment_duration: 160, media_time, media_rate: 0x10000 };
     // the edit takes the delay back itself (ffmpeg, x264, newer Adobe exports): pictures 0 to 3
-    let exact = Mp4Source::open("exact.mov", delayed_mov_with_edits(vec![play(1)])).expect("open");
+    let exact = Mp4Source::open("exact.mov", delayed_mov_with_edits(vec![play(1)], false)).expect("open");
     let pictures = shown(&exact, 4);
     assert!(pictures.windows(2).all(|w| w[0] < w[1]), "one picture per frame, in order: {pictures:?}");
     // the edit starts at 0 and the first picture is at 1: the same four frames
-    let late = Mp4Source::open("late.mov", delayed_mov_with_edits(vec![play(0)])).expect("open");
+    let late = Mp4Source::open("late.mov", delayed_mov_with_edits(vec![play(0)], false)).expect("open");
     assert_eq!(late.info().duration, Tick::from_rational(4, 1, 25));
     assert_eq!(shown(&late, 4), pictures, "the first picture is on frame zero and the last one shows");
-    // a delay somebody asked for (an empty edit of one frame) stays, and the pictures follow it
+    // a video-only file with a leading empty edit is rebased to its first picture (#1276)
     let empty = Edit { segment_duration: 40, media_time: -1, media_rate: 0x10000 };
-    let delayed = Mp4Source::open("delayed.mov", delayed_mov_with_edits(vec![empty, play(0)])).expect("open");
-    assert_eq!(delayed.info().duration, Tick::from_rational(5, 1, 25));
-    let seen = shown(&delayed, 5);
-    assert_eq!(seen.get(1..), Some(pictures.as_slice()), "one frame of delay, then every picture: {seen:?}");
+    let delayed = Mp4Source::open("delayed.mov", delayed_mov_with_edits(vec![empty, play(0)], false)).expect("open");
+    assert_eq!(delayed.info().duration, Tick::from_rational(4, 1, 25));
+    assert_eq!(shown(&delayed, 4), pictures, "video-only leading empty edit rebases to frame zero");
+    // with an audio track at t = 0, the leading empty edit's inter-stream delay is preserved
+    let synced = Mp4Source::open("delayed_audio.mov", delayed_mov_with_edits(vec![empty, play(0)], true)).expect("open");
+    assert_eq!(synced.info().duration, Tick::from_rational(5, 1, 25));
+    let seen = shown(&synced, 5);
+    assert_eq!(seen.get(1..), Some(pictures.as_slice()), "one frame of delay against audio, then every picture: {seen:?}");
 }
 
 /// Overwrite the big-endian u32 `skip` bytes after the first `fourcc` box type.
